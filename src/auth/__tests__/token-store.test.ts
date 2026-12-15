@@ -6,7 +6,8 @@ vi.mock("node:fs", () => ({
   readFileSync: vi.fn(),
   writeFileSync: vi.fn(),
   mkdirSync: vi.fn(),
-  chmodSync: vi.fn(),
+  renameSync: vi.fn(),
+  unlinkSync: vi.fn(),
 }));
 
 // Mock node:os — must include hostname and userInfo for encryption key derivation
@@ -20,13 +21,17 @@ vi.mock("node:os", async (importOriginal) => {
   };
 });
 
-import { readFileSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
 import { loadTokensFromDisk, saveTokensToDisk } from "../token-store.js";
 
 const mockedReadFileSync = vi.mocked(readFileSync);
 const mockedWriteFileSync = vi.mocked(writeFileSync);
 const mockedMkdirSync = vi.mocked(mkdirSync);
-const mockedChmodSync = vi.mocked(chmodSync);
+const mockedRenameSync = vi.mocked(renameSync);
+
+// An unsigned JWT whose claims the store can read.
+const jwtFor = (claims: Record<string, unknown>) =>
+  `eyJhbGciOiJFUzI1NiJ9.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
 
 describe("loadTokensFromDisk", () => {
   it("returns tokens from the CLI's plaintext auth without writing the file", () => {
@@ -168,14 +173,15 @@ describe("saveTokensToDisk", () => {
       expect.stringContaining(".ulink"),
       { recursive: true },
     );
+    // Written to a 0600 temp file, then renamed over config.json.
     expect(mockedWriteFileSync).toHaveBeenCalledWith(
-      expect.stringContaining("config.json"),
+      expect.stringMatching(/\.tmp$/),
       expect.any(String),
-      "utf-8",
+      { encoding: "utf-8", mode: 0o600, flag: "wx" },
     );
-    expect(mockedChmodSync).toHaveBeenCalledWith(
-      expect.stringContaining("config.json"),
-      0o600,
+    expect(mockedRenameSync).toHaveBeenCalledWith(
+      mockedWriteFileSync.mock.calls[0][0],
+      expect.stringMatching(/config\.json$/),
     );
 
     const written = JSON.parse(
@@ -225,7 +231,9 @@ describe("saveTokensToDisk", () => {
       }),
     );
 
-    saveTokensToDisk(tokens);
+    // Same account as the stored user, so `user` is kept.
+    const sameUser = jwtFor({ sub: "u-1", email: "dev@example.com" });
+    saveTokensToDisk({ ...tokens, accessToken: sameUser });
 
     const written = JSON.parse(
       mockedWriteFileSync.mock.calls[0][1] as string,
@@ -233,7 +241,7 @@ describe("saveTokensToDisk", () => {
     // Same shape the CLI's AuthConfig.fromJson reads.
     expect(written.auth).toEqual({
       type: "jwt",
-      token: "new-access",
+      token: sameUser,
       refreshToken: "new-refresh",
       expiresAt: new Date(1700000000000).toISOString(),
       user: { email: "dev@example.com", userId: "u-1" },
@@ -359,7 +367,7 @@ describe("CLI plaintext session round-trip", () => {
     expect(mockedWriteFileSync).not.toHaveBeenCalled();
 
     const refreshed: OAuthTokens = {
-      accessToken: "mcp-access",
+      accessToken: jwtFor({ sub: "u-1", email: "dev@example.com" }),
       refreshToken: "mcp-refresh",
       expiresAt: Date.now() + 7200_000,
     };
@@ -369,7 +377,7 @@ describe("CLI plaintext session round-trip", () => {
     const written = JSON.parse(savedContent);
     expect(written.auth.type).toBe("jwt");
     expect(written.auth.user).toEqual({ email: "dev@example.com", userId: "u-1" });
-    expect(written.auth.token).toBe("mcp-access");
+    expect(written.auth.token).toBe(refreshed.accessToken);
 
     mockedReadFileSync.mockReturnValue(savedContent);
     expect(loadTokensFromDisk()).toEqual(refreshed);

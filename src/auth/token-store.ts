@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { createCipheriv, createDecipheriv, scryptSync, randomBytes } from "node:crypto";
 import { homedir, hostname, userInfo } from "node:os";
 import { join } from "node:path";
@@ -57,6 +57,20 @@ interface CliAuthSection {
 }
 
 /**
+ * True when `auth` is the CLI's plaintext JWT session. The CLI and the MCP
+ * share that session, so while it exists it is the only source of tokens:
+ * `auth_encrypted` is ignored, and the save guard compares against it.
+ */
+function isCliJwtSession(auth: unknown): auth is Record<string, unknown> {
+  return (
+    auth !== null &&
+    typeof auth === "object" &&
+    !Array.isArray(auth) &&
+    (auth as Record<string, unknown>).type === "jwt"
+  );
+}
+
+/**
  * Load OAuthTokens from ~/.ulink/config.json if present and valid.
  * Supports both encrypted (v2) and legacy plaintext (v1) formats.
  * Returns undefined if file missing, auth missing, or expired.
@@ -66,8 +80,8 @@ export function loadTokensFromDisk(): OAuthTokens | undefined {
     const raw = readFileSync(CONFIG_PATH, "utf-8");
     const config = JSON.parse(raw) as Record<string, unknown>;
 
-    // Try encrypted format first
-    if (typeof config.auth_encrypted === "string") {
+    // Encrypted format, unless the CLI's shared JWT session is present
+    if (!isCliJwtSession(config.auth) && typeof config.auth_encrypted === "string") {
       try {
         const decrypted = decrypt(config.auth_encrypted);
         const auth = JSON.parse(decrypted) as CliAuthSection;
@@ -119,8 +133,8 @@ export function loadRefreshTokenFromDisk(): string | undefined {
     const raw = readFileSync(CONFIG_PATH, "utf-8");
     const config = JSON.parse(raw) as Record<string, unknown>;
 
-    // Try encrypted format first
-    if (typeof config.auth_encrypted === "string") {
+    // Encrypted format, unless the CLI's shared JWT session is present
+    if (!isCliJwtSession(config.auth) && typeof config.auth_encrypted === "string") {
       try {
         const decrypted = decrypt(config.auth_encrypted);
         const auth = JSON.parse(decrypted) as CliAuthSection;
@@ -145,17 +159,39 @@ export function loadRefreshTokenFromDisk(): string | undefined {
 /**
  * Read the `sub` and `email` claims from a JWT access token without verifying
  * it (the token came straight from the auth server). Returns undefined when
- * the token is not a JWT or either claim is missing.
+ * the token cannot be decoded or has no string `sub`; `email` is "" when
+ * missing.
  */
 function userFromAccessToken(token: string): { email: string; userId: string } | undefined {
   try {
     const payload = token.split(".")[1];
     if (!payload) return undefined;
     const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf-8")) as Record<string, unknown>;
-    if (typeof claims.sub !== "string" || typeof claims.email !== "string") return undefined;
-    return { email: claims.email, userId: claims.sub };
+    if (typeof claims.sub !== "string" || claims.sub === "") return undefined;
+    return { email: typeof claims.email === "string" ? claims.email : "", userId: claims.sub };
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Write config.json atomically: write a 0600 temp file in the same directory,
+ * then rename it over config.json, so a concurrent reader (the CLI or another
+ * MCP process) never sees a partly written file.
+ */
+function writeConfigAtomic(config: Record<string, unknown>): void {
+  mkdirSync(CONFIG_DIR, { recursive: true });
+  const tmpPath = join(CONFIG_DIR, `.config.json.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmpPath, JSON.stringify(config, null, 2) + "\n", { encoding: "utf-8", mode: 0o600, flag: "wx" });
+    renameSync(tmpPath, CONFIG_PATH);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Temp file was never created or is already gone.
+    }
+    throw err;
   }
 }
 
@@ -177,7 +213,8 @@ function userFromAccessToken(token: string): { email: string; userId: string } |
  *
  * Without `previousRefreshToken` (a fresh sign-in), `user` is set from the new
  * access token's `sub` and `email` claims when `sub` differs from the stored
- * user id, so the CLI does not show the previous account.
+ * user id, so the CLI does not show the previous account. If the claims
+ * cannot be read, `user` is dropped, since it cannot be shown to match.
  */
 export function saveTokensToDisk(tokens: OAuthTokens, previousRefreshToken?: string): void {
   try {
@@ -196,14 +233,8 @@ export function saveTokensToDisk(tokens: OAuthTokens, previousRefreshToken?: str
       expiresAt: new Date(tokens.expiresAt).toISOString(),
     };
 
-    const cliAuth = config.auth;
-    if (
-      cliAuth !== null &&
-      typeof cliAuth === "object" &&
-      !Array.isArray(cliAuth) &&
-      (cliAuth as Record<string, unknown>).type === "jwt"
-    ) {
-      const current = cliAuth as Record<string, unknown>;
+    if (isCliJwtSession(config.auth)) {
+      const current = config.auth;
       if (previousRefreshToken !== undefined && current.refreshToken !== previousRefreshToken) {
         // The CLI wrote a newer session since this refresh started.
         return;
@@ -218,7 +249,9 @@ export function saveTokensToDisk(tokens: OAuthTokens, previousRefreshToken?: str
       if (previousRefreshToken === undefined) {
         const user = userFromAccessToken(tokens.accessToken);
         const storedUserId = (current.user as { userId?: unknown } | undefined)?.userId;
-        if (user && user.userId !== storedUserId) {
+        if (!user) {
+          delete updated.user;
+        } else if (user.userId !== storedUserId) {
           updated.user = user;
         }
       }
@@ -229,9 +262,7 @@ export function saveTokensToDisk(tokens: OAuthTokens, previousRefreshToken?: str
       config.auth_encrypted = encrypt(JSON.stringify(authData));
     }
 
-    mkdirSync(CONFIG_DIR, { recursive: true });
-    writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + "\n", "utf-8");
-    chmodSync(CONFIG_PATH, 0o600);
+    writeConfigAtomic(config);
   } catch (err) {
     console.error("Failed to save tokens to disk:", err);
   }
