@@ -1,7 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { getApiKey } from "../auth/api-key.js";
 import { refreshAccessToken, type OAuthTokens } from "../auth/oauth.js";
-import { loadTokensFromDisk, saveTokensToDisk } from "../auth/token-store.js";
+import {
+  loadTokensFromDisk,
+  loadRefreshTokenFromDisk,
+  saveTokensToDisk,
+} from "../auth/token-store.js";
 
 // Shown when a data tool is used without valid credentials. Data tools never
 // launch the browser flow themselves — the `authenticate` tool is the single
@@ -153,9 +157,23 @@ async function getOAuthTokens(): Promise<OAuthTokens | undefined> {
   if (!oauthTokens) return undefined;
 
   if (oauthTokens.expiresAt - Date.now() < TOKEN_REFRESH_BUFFER_MS) {
+    // The CLI shares this session and may have refreshed or signed in since
+    // the cache was filled. Prefer what is on disk, so a stale cached session
+    // never overwrites a newer one and an already-rotated refresh token is
+    // never reused.
+    const disk = loadTokensFromDisk();
+    if (disk && disk.accessToken !== oauthTokens.accessToken) {
+      oauthTokens = disk;
+      if (oauthTokens.expiresAt - Date.now() >= TOKEN_REFRESH_BUFFER_MS) {
+        return oauthTokens;
+      }
+    }
+    // Disk refresh token first; the cached one only when disk has no session
+    // (for example after `ulink logout`).
+    const refreshToken = loadRefreshTokenFromDisk() ?? oauthTokens.refreshToken;
     try {
-      oauthTokens = await refreshAccessToken(oauthTokens.refreshToken);
-      saveTokensToDisk(oauthTokens);
+      oauthTokens = await refreshAccessToken(refreshToken);
+      saveTokensToDisk(oauthTokens, refreshToken);
     } catch {
       // Refresh failed — require an explicit re-authentication.
       oauthTokens = undefined;

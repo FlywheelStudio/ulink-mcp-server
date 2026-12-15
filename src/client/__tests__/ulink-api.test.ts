@@ -12,18 +12,24 @@ vi.mock("../../auth/oauth.js", () => ({
 
 vi.mock("../../auth/token-store.js", () => ({
   loadTokensFromDisk: vi.fn(),
+  loadRefreshTokenFromDisk: vi.fn(),
   saveTokensToDisk: vi.fn(),
 }));
 
 import { getApiKey } from "../../auth/api-key.js";
 import { browserOAuthFlow, refreshAccessToken } from "../../auth/oauth.js";
-import { loadTokensFromDisk, saveTokensToDisk } from "../../auth/token-store.js";
+import {
+  loadTokensFromDisk,
+  loadRefreshTokenFromDisk,
+  saveTokensToDisk,
+} from "../../auth/token-store.js";
 import type { OAuthTokens } from "../../auth/oauth.js";
 
 const mockedGetApiKey = vi.mocked(getApiKey);
 const mockedBrowserOAuthFlow = vi.mocked(browserOAuthFlow);
 const mockedRefreshAccessToken = vi.mocked(refreshAccessToken);
 const mockedLoadTokensFromDisk = vi.mocked(loadTokensFromDisk);
+const mockedLoadRefreshTokenFromDisk = vi.mocked(loadRefreshTokenFromDisk);
 const mockedSaveTokensToDisk = vi.mocked(saveTokensToDisk);
 
 const mockFetch = vi.fn();
@@ -52,6 +58,7 @@ describe("apiRequest", () => {
     }));
     vi.doMock("../../auth/token-store.js", () => ({
       loadTokensFromDisk: mockedLoadTokensFromDisk,
+      loadRefreshTokenFromDisk: mockedLoadRefreshTokenFromDisk,
       saveTokensToDisk: mockedSaveTokensToDisk,
     }));
 
@@ -241,7 +248,7 @@ describe("apiRequest", () => {
     await apiRequest("GET", "/test");
 
     expect(mockedRefreshAccessToken).toHaveBeenCalledWith("old-refresh");
-    expect(mockedSaveTokensToDisk).toHaveBeenCalledWith(refreshedTokens);
+    expect(mockedSaveTokensToDisk).toHaveBeenCalledWith(refreshedTokens, "old-refresh");
     expect(mockFetch).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({
@@ -250,6 +257,62 @@ describe("apiRequest", () => {
         }),
       }),
     );
+  });
+
+  it("adopts a newer disk session instead of refreshing the stale cached one", async () => {
+    mockedGetApiKey.mockReturnValue(undefined);
+    // First request caches account A, close to expiry.
+    mockedLoadTokensFromDisk.mockReturnValueOnce({
+      accessToken: "a-token",
+      refreshToken: "a-refresh",
+      expiresAt: Date.now() + 60_000,
+    });
+    mockFetch.mockResolvedValue(okResponse());
+    await apiRequest("GET", "/projects");
+
+    // The CLI signs in (or refreshes) meanwhile; the cache is now in the buffer.
+    const later = Date.now() + 45_000;
+    mockedLoadTokensFromDisk.mockReturnValue({
+      accessToken: "b-token",
+      refreshToken: "b-refresh",
+      expiresAt: later + 3600_000,
+    });
+    mockFetch.mockClear();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(later);
+    try {
+      await apiRequest("GET", "/projects");
+    } finally {
+      clock.mockRestore();
+    }
+
+    expect(mockedRefreshAccessToken).not.toHaveBeenCalled();
+    expect(mockedSaveTokensToDisk).not.toHaveBeenCalled();
+    expect(sentHeaders().Authorization).toBe("Bearer b-token");
+  });
+
+  it("refreshes with the disk refresh token when the CLI rotated it", async () => {
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValueOnce({
+      accessToken: "cached-token",
+      refreshToken: "cached-refresh",
+      expiresAt: Date.now() + 10_000,
+    });
+    // Disk access token already expired (not loadable), refresh token is newer.
+    mockedLoadTokensFromDisk.mockReturnValue(undefined);
+    mockedLoadRefreshTokenFromDisk.mockReturnValue("disk-refresh");
+    const refreshed: OAuthTokens = {
+      accessToken: "refreshed-token",
+      refreshToken: "next-refresh",
+      expiresAt: Date.now() + 3600_000,
+    };
+    mockedRefreshAccessToken.mockResolvedValue(refreshed);
+    mockFetch.mockResolvedValue(okResponse());
+
+    await apiRequest("GET", "/projects");
+
+    expect(mockedRefreshAccessToken).toHaveBeenCalledWith("disk-refresh");
+    expect(mockedSaveTokensToDisk).toHaveBeenCalledWith(refreshed, "disk-refresh");
+    expect(sentHeaders().Authorization).toBe("Bearer refreshed-token");
   });
 
   it("throws not-authenticated (without launching the browser) when token refresh fails", async () => {

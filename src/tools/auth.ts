@@ -53,7 +53,7 @@ export function registerAuthTools(server: McpServer): void {
         if (refreshToken) {
           try {
             const newTokens = await refreshAccessToken(refreshToken);
-            saveTokensToDisk(newTokens);
+            saveTokensToDisk(newTokens, refreshToken);
             return {
               content: [{
                 type: "text",

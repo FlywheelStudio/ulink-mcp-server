@@ -116,7 +116,7 @@ describe("Auth tools", () => {
       const result = await handler({});
 
       expect(mockedRefreshAccessToken).toHaveBeenCalledWith("old-refresh-tok");
-      expect(mockedSaveTokensToDisk).toHaveBeenCalledWith(newTokens);
+      expect(mockedSaveTokensToDisk).toHaveBeenCalledWith(newTokens, "old-refresh-tok");
 
       const parsed = JSON.parse(result.content[0].text);
       expect(parsed.authenticated).toBe(true);

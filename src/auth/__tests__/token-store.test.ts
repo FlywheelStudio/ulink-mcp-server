@@ -244,6 +244,58 @@ describe("saveTokensToDisk", () => {
     expect(written.supabaseUrl).toBe("https://example.com");
   });
 
+  const cliConfig = (refreshToken: string) =>
+    JSON.stringify({
+      auth: {
+        type: "jwt",
+        token: "cli-access",
+        refreshToken,
+        expiresAt: "2026-01-01T00:00:00.000Z",
+        user: { email: "b@example.com", userId: "u-b" },
+      },
+      projects: [],
+    });
+
+  it("updates the CLI's auth after a refresh when it still holds the exchanged refresh token", () => {
+    mockedReadFileSync.mockReturnValue(cliConfig("old-refresh"));
+
+    saveTokensToDisk(tokens, "old-refresh");
+
+    const written = JSON.parse(mockedWriteFileSync.mock.calls[0][1] as string);
+    expect(written.auth.token).toBe("new-access");
+    expect(written.auth.refreshToken).toBe("new-refresh");
+    expect(written.auth.user).toEqual({ email: "b@example.com", userId: "u-b" });
+  });
+
+  it("does not overwrite the CLI's auth when it holds a different refresh token", () => {
+    // The CLI signed in or refreshed while the MCP's refresh was in flight.
+    mockedReadFileSync.mockReturnValue(cliConfig("cli-newer-refresh"));
+
+    saveTokensToDisk(tokens, "old-refresh");
+
+    expect(mockedWriteFileSync).not.toHaveBeenCalled();
+  });
+
+  it("sets user from the token claims when a sign-in is a different account", () => {
+    mockedReadFileSync.mockReturnValue(cliConfig("cli-refresh"));
+    const claims = Buffer.from(
+      JSON.stringify({ sub: "u-a", email: "a@example.com" }),
+    ).toString("base64url");
+    const signIn: OAuthTokens = {
+      accessToken: `eyJhbGciOiJFUzI1NiJ9.${claims}.sig`,
+      refreshToken: "a-refresh",
+      expiresAt: 1700000000000,
+    };
+
+    saveTokensToDisk(signIn);
+
+    const written = JSON.parse(mockedWriteFileSync.mock.calls[0][1] as string);
+    expect(written.auth.token).toBe(signIn.accessToken);
+    expect(written.auth.refreshToken).toBe("a-refresh");
+    // Same shape as the CLI's UserInfo (email, userId).
+    expect(written.auth.user).toEqual({ email: "a@example.com", userId: "u-a" });
+  });
+
   it("leaves a CLI API-key auth untouched and writes auth_encrypted", () => {
     const apiKeyAuth = { type: "apiKey", apiKey: "ulk_cli_key" };
     mockedReadFileSync.mockReturnValue(JSON.stringify({ auth: apiKeyAuth }));
