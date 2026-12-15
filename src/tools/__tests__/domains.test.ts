@@ -94,6 +94,43 @@ describe("Domain tools", () => {
       expect(result2.content[0].text).toContain("CNAME  l.example.com  ->  custom-domains.ulink.ly");
     });
 
+    it("lists the Ulinkly ownership TXT record first when the API sends it", async () => {
+      mockedApiRequest.mockResolvedValue({
+        id: "d7",
+        host: "links.example.com",
+        type: "custom",
+        verified: false,
+        ownership_txt_record_name: "_ulinkly-verify.links.example.com",
+        ownership_txt_record_value: "ulink-verify-links-example-com-1734190000000",
+        recommended_dns_record: { type: "CNAME", name: "links", value: "cname.vercel-dns.com" },
+      });
+      const handler = getHandler("add_domain");
+      const text = (await handler({ projectId: "p1", host: "links.example.com" })).content[0].text;
+
+      const txtLine = "TXT  _ulinkly-verify.links.example.com  ->  ulink-verify-links-example-com-1734190000000";
+      expect(text).toContain(txtLine);
+      expect(text.indexOf(txtLine)).toBeLessThan(text.indexOf("CNAME  links  ->  cname.vercel-dns.com"));
+    });
+
+    it("omits the ownership TXT record once it is verified or the domain is verified", async () => {
+      const handler = getHandler("add_domain");
+      const base = {
+        id: "d8",
+        host: "links.example.com",
+        ownership_txt_record_name: "_ulinkly-verify.links.example.com",
+        ownership_txt_record_value: "tok",
+        cname_target: "cname.vercel-dns.com",
+      };
+      mockedApiRequest.mockResolvedValue({ ...base, ownership_txt_verified: true });
+      expect((await handler({ projectId: "p1", host: "links.example.com" })).content[0].text).not.toContain(
+        "TXT  _ulinkly-verify",
+      );
+      mockedApiRequest.mockResolvedValue({ ...base, verified: true });
+      expect((await handler({ projectId: "p1", host: "links.example.com" })).content[0].text).not.toContain(
+        "TXT  _ulinkly-verify",
+      );
+    });
+
     it("infers type 'shared' for a *.shared.ly host and sends the full host", async () => {
       const newDomain = { id: "d5", host: "myapp.shared.ly", type: "shared", verified: true };
       mockedApiRequest.mockResolvedValue(newDomain);
@@ -149,6 +186,45 @@ describe("Domain tools", () => {
       expect(result.content[0].text).toBe(
         JSON.stringify(verifyResult, null, 2),
       );
+    });
+
+    describe("when the ownership TXT check failed", () => {
+      const failed = {
+        id: "d1",
+        host: "links.example.com",
+        type: "custom",
+        verified: false,
+        verification_succeeded: false,
+        ownership_txt_verified: false,
+        ownership_txt_record_name: "_ulinkly-verify.links.example.com",
+        ownership_txt_record_value: "tok-123",
+      };
+      const recordLine = "- TXT  _ulinkly-verify.links.example.com  ->  tok-123";
+
+      it.each([
+        ["missing", "was not found yet"],
+        ["mismatch", "was found, but its value does not match"],
+        ["error", "could not be looked up right now"],
+        [undefined, "was not found yet"],
+      ])("names the record and the reason for status %s", async (status, reason) => {
+        const data = { ...failed, ownership_txt_status: status };
+        mockedApiRequest.mockResolvedValue(data);
+
+        const text = (await getHandler("verify_domain")({ domainId: "d1" })).content[0].text;
+
+        expect(text).toContain(`The Ulinkly ownership TXT record ${reason}`);
+        expect(text).toContain(recordLine);
+        expect(text).toContain(JSON.stringify(data, null, 2));
+      });
+
+      it("adds nothing when the TXT check passed", async () => {
+        const data = { ...failed, ownership_txt_verified: true, ownership_txt_status: "match" };
+        mockedApiRequest.mockResolvedValue(data);
+
+        const text = (await getHandler("verify_domain")({ domainId: "d1" })).content[0].text;
+
+        expect(text).toBe(JSON.stringify(data, null, 2));
+      });
     });
 
     it("returns error on failure", async () => {
