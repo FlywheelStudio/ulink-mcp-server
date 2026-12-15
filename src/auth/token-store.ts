@@ -96,17 +96,14 @@ export function loadTokensFromDisk(): OAuthTokens | undefined {
       return undefined;
     }
 
-    // Migrate legacy tokens to encrypted format on next save
-    const tokens: OAuthTokens = {
+    // Loading never writes the file. The plaintext `auth` section belongs to
+    // the ulink CLI, which reads only that key; rewriting it here signed the
+    // CLI out.
+    return {
       accessToken: auth.token,
       refreshToken: auth.refreshToken,
       expiresAt,
     };
-
-    // Auto-migrate: re-save in encrypted format
-    saveTokensToDisk(tokens);
-
-    return tokens;
   } catch {
     return undefined;
   }
@@ -146,9 +143,14 @@ export function loadRefreshTokenFromDisk(): string | undefined {
 }
 
 /**
- * Persist OAuthTokens to ~/.ulink/config.json using encrypted storage.
+ * Persist OAuthTokens to ~/.ulink/config.json.
  * Preserves projects, supabaseUrl, supabaseAnonKey and all other fields.
- * Removes legacy plaintext auth section on save.
+ *
+ * If the ulink CLI is signed in (plaintext `auth` with type "jwt"), the CLI
+ * and the MCP share that session: update `auth` in place with the new tokens
+ * (keeping `type`, `user` and any other fields) and drop `auth_encrypted`, so
+ * there is one copy of the rotating refresh token. The CLI reads only `auth`
+ * (ulink_cli lib/models/auth_config.dart). Otherwise write `auth_encrypted`.
  */
 export function saveTokensToDisk(tokens: OAuthTokens): void {
   try {
@@ -167,9 +169,25 @@ export function saveTokensToDisk(tokens: OAuthTokens): void {
       expiresAt: new Date(tokens.expiresAt).toISOString(),
     };
 
-    config.auth_encrypted = encrypt(JSON.stringify(authData));
-    // Remove legacy plaintext auth if present
-    delete config.auth;
+    const cliAuth = config.auth;
+    if (
+      cliAuth !== null &&
+      typeof cliAuth === "object" &&
+      !Array.isArray(cliAuth) &&
+      (cliAuth as Record<string, unknown>).type === "jwt"
+    ) {
+      // CLI session: update in place, never delete it.
+      config.auth = {
+        ...(cliAuth as Record<string, unknown>),
+        token: authData.token,
+        refreshToken: authData.refreshToken,
+        expiresAt: authData.expiresAt,
+      };
+      delete config.auth_encrypted;
+    } else {
+      // MCP-only (or a CLI API-key login, left untouched).
+      config.auth_encrypted = encrypt(JSON.stringify(authData));
+    }
 
     mkdirSync(CONFIG_DIR, { recursive: true });
     writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + "\n", "utf-8");

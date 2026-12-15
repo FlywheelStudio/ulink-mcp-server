@@ -29,7 +29,7 @@ const mockedMkdirSync = vi.mocked(mkdirSync);
 const mockedChmodSync = vi.mocked(chmodSync);
 
 describe("loadTokensFromDisk", () => {
-  it("returns tokens from legacy plaintext config and auto-migrates", () => {
+  it("returns tokens from the CLI's plaintext auth without writing the file", () => {
     const futureDate = new Date(Date.now() + 3600_000).toISOString();
     mockedReadFileSync.mockReturnValue(
       JSON.stringify({
@@ -49,8 +49,8 @@ describe("loadTokensFromDisk", () => {
       expiresAt: new Date(futureDate).getTime(),
     });
 
-    // Auto-migration should have triggered a save
-    expect(mockedWriteFileSync).toHaveBeenCalled();
+    // Loading must not rewrite the file: the CLI reads only `auth`.
+    expect(mockedWriteFileSync).not.toHaveBeenCalled();
   });
 
   it("returns undefined when file does not exist", () => {
@@ -209,10 +209,19 @@ describe("saveTokensToDisk", () => {
     expect(written.auth).toBeUndefined();
   });
 
-  it("removes legacy plaintext auth when saving", () => {
+  it("updates the CLI's plaintext auth in place instead of deleting it", () => {
     mockedReadFileSync.mockReturnValue(
       JSON.stringify({
-        auth: { type: "jwt", token: "old", refreshToken: "old", expiresAt: "old" },
+        auth: {
+          type: "jwt",
+          token: "old-access",
+          refreshToken: "old-refresh",
+          expiresAt: "2026-01-01T00:00:00.000Z",
+          user: { email: "dev@example.com", userId: "u-1" },
+        },
+        auth_encrypted: "stale:stale:stale",
+        projects: [{ projectId: "p1", projectName: "P1" }],
+        supabaseUrl: "https://example.com",
       }),
     );
 
@@ -221,7 +230,30 @@ describe("saveTokensToDisk", () => {
     const written = JSON.parse(
       mockedWriteFileSync.mock.calls[0][1] as string,
     );
-    expect(written.auth).toBeUndefined();
+    // Same shape the CLI's AuthConfig.fromJson reads.
+    expect(written.auth).toEqual({
+      type: "jwt",
+      token: "new-access",
+      refreshToken: "new-refresh",
+      expiresAt: new Date(1700000000000).toISOString(),
+      user: { email: "dev@example.com", userId: "u-1" },
+    });
+    // One copy of the rotating refresh token.
+    expect(written.auth_encrypted).toBeUndefined();
+    expect(written.projects).toEqual([{ projectId: "p1", projectName: "P1" }]);
+    expect(written.supabaseUrl).toBe("https://example.com");
+  });
+
+  it("leaves a CLI API-key auth untouched and writes auth_encrypted", () => {
+    const apiKeyAuth = { type: "apiKey", apiKey: "ulk_cli_key" };
+    mockedReadFileSync.mockReturnValue(JSON.stringify({ auth: apiKeyAuth }));
+
+    saveTokensToDisk(tokens);
+
+    const written = JSON.parse(
+      mockedWriteFileSync.mock.calls[0][1] as string,
+    );
+    expect(written.auth).toEqual(apiKeyAuth);
     expect(written.auth_encrypted).toBeDefined();
   });
 
@@ -252,6 +284,43 @@ describe("saveTokensToDisk", () => {
     );
     expect(written.auth_encrypted).toBeDefined();
     expect(written.auth).toBeUndefined();
+  });
+});
+
+describe("CLI plaintext session round-trip", () => {
+  it("keeps auth across load then save, and loads the refreshed tokens", () => {
+    const future = new Date(Date.now() + 3600_000).toISOString();
+    mockedReadFileSync.mockReturnValue(
+      JSON.stringify({
+        auth: {
+          type: "jwt",
+          token: "cli-access",
+          refreshToken: "cli-refresh",
+          expiresAt: future,
+          user: { email: "dev@example.com", userId: "u-1" },
+        },
+        projects: [],
+      }),
+    );
+
+    expect(loadTokensFromDisk()?.accessToken).toBe("cli-access");
+    expect(mockedWriteFileSync).not.toHaveBeenCalled();
+
+    const refreshed: OAuthTokens = {
+      accessToken: "mcp-access",
+      refreshToken: "mcp-refresh",
+      expiresAt: Date.now() + 7200_000,
+    };
+    saveTokensToDisk(refreshed);
+
+    const savedContent = mockedWriteFileSync.mock.calls[0][1] as string;
+    const written = JSON.parse(savedContent);
+    expect(written.auth.type).toBe("jwt");
+    expect(written.auth.user).toEqual({ email: "dev@example.com", userId: "u-1" });
+    expect(written.auth.token).toBe("mcp-access");
+
+    mockedReadFileSync.mockReturnValue(savedContent);
+    expect(loadTokensFromDisk()).toEqual(refreshed);
   });
 });
 
