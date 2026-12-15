@@ -209,6 +209,7 @@ describe("Domain tools", () => {
         ["mismatch", "was found, but its value does not match"],
         ["error", "could not be looked up right now"],
         [undefined, "was not found yet"],
+        ["no_token", "was not found yet"],
       ])("names the record and the reason for status %s", async (status, reason) => {
         const data = { ...failed, ownership_txt_status: status };
         mockedApiRequest.mockResolvedValue(data);
@@ -220,6 +221,29 @@ describe("Domain tools", () => {
           `${recordLine}\nIf your DNS provider adds your domain to record names, enter only the part before it.`,
         );
         expect(text).toContain(JSON.stringify(data, null, 2));
+      });
+
+      it("adds nothing when the status is no_token and the record fields are absent", async () => {
+        const data = {
+          ...failed,
+          ownership_txt_status: "no_token",
+          ownership_txt_record_name: undefined,
+          ownership_txt_record_value: undefined,
+        };
+        mockedApiRequest.mockResolvedValue(data);
+
+        const text = (await getHandler("verify_domain")({ domainId: "d1" })).content[0].text;
+
+        expect(text).toBe(JSON.stringify(data, null, 2));
+      });
+
+      it("adds nothing for a failed verify from an older API without ownership fields", async () => {
+        const data = { id: "d1", host: "links.example.com", verified: false, verification_succeeded: false };
+        mockedApiRequest.mockResolvedValue(data);
+
+        const text = (await getHandler("verify_domain")({ domainId: "d1" })).content[0].text;
+
+        expect(text).toBe(JSON.stringify(data, null, 2));
       });
 
       it("adds nothing when the TXT check passed", async () => {
