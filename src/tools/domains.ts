@@ -175,6 +175,9 @@ function ownershipTxtRecord(d: Record<string, any>): DnsRecord | null {
   return { type: "TXT", name: String(d.ownership_txt_record_name), value: String(d.ownership_txt_record_value) };
 }
 
+/** Same wording as the dashboard's domain card, for providers that append the zone. */
+const RECORD_NAME_NOTE = "If your DNS provider adds your domain to record names, enter only the part before it.";
+
 const OWNERSHIP_TXT_REASONS: Record<string, string> = {
   missing: "was not found yet",
   mismatch: "was found, but its value does not match",
@@ -194,6 +197,7 @@ export function formatVerifyOwnershipHint(data: unknown): string {
   return [
     `The Ulinkly ownership TXT record ${reason}. It must exist with exactly this value:`,
     `- ${record.type}  ${record.name}  ->  ${record.value}`,
+    RECORD_NAME_NOTE,
   ].join("\n");
 }
 
@@ -232,6 +236,7 @@ export function formatCustomDomainSetup(data: unknown, host: string): string {
   if (records.length > 0) {
     lines.push("Add these DNS records at your DNS provider:");
     for (const r of records) lines.push(`- ${r.type}  ${r.name}  ->  ${r.value}`);
+    lines.push(RECORD_NAME_NOTE);
   } else {
     lines.push("Open the Ulinkly dashboard (Domains) to see the DNS records to add at your DNS provider.");
   }

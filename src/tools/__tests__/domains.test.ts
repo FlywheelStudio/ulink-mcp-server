@@ -110,6 +110,9 @@ describe("Domain tools", () => {
       const txtLine = "TXT  _ulinkly-verify.links.example.com  ->  ulink-verify-links-example-com-1734190000000";
       expect(text).toContain(txtLine);
       expect(text.indexOf(txtLine)).toBeLessThan(text.indexOf("CNAME  links  ->  cname.vercel-dns.com"));
+      const note = "If your DNS provider adds your domain to record names, enter only the part before it.";
+      expect(text.split(note)).toHaveLength(2);
+      expect(text.indexOf(note)).toBeGreaterThan(text.indexOf("CNAME  links  ->  cname.vercel-dns.com"));
     });
 
     it("omits the ownership TXT record once it is verified or the domain is verified", async () => {
@@ -213,7 +216,9 @@ describe("Domain tools", () => {
         const text = (await getHandler("verify_domain")({ domainId: "d1" })).content[0].text;
 
         expect(text).toContain(`The Ulinkly ownership TXT record ${reason}`);
-        expect(text).toContain(recordLine);
+        expect(text).toContain(
+          `${recordLine}\nIf your DNS provider adds your domain to record names, enter only the part before it.`,
+        );
         expect(text).toContain(JSON.stringify(data, null, 2));
       });
 
