@@ -6,18 +6,18 @@
     "url": "https://github.com/FlywheelStudio/ulink-mcp-server",
     "source": "github"
   },
-  "version": "0.1.22",
+  "version": "0.1.24",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@ulinkly/mcp-server",
-      "version": "0.1.22",
+      "version": "0.1.24",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
-          "description": "Optional API key for authentication (alternative to browser OAuth)",
+          "description": "Optional API key for SDK routes. Project, domain and link tools need sign-in (authenticate tool)",
           "isRequired": false,
           "format": "string",
           "isSecret": true,
