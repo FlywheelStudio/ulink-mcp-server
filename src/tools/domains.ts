@@ -104,8 +104,10 @@ export function registerDomainTools(server: McpServer): void {
     async ({ domainId }) => {
       try {
         const data = await apiRequest("POST", `/domains/${domainId}/verify`);
+        const json = JSON.stringify(data, null, 2);
+        const hint = formatVerifyOwnershipHint(data);
         return {
-          content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+          content: [{ type: "text", text: hint ? `${hint}\n\n${json}` : json }],
         };
       } catch (err) {
         return {
@@ -163,12 +165,52 @@ interface DnsRecord {
 }
 
 /**
+ * The Ulinkly ownership TXT record (`_ulinkly-verify.<host>`), when the API
+ * sent it and it is still needed: the domain is unverified and the last
+ * verify call did not find it.
+ */
+function ownershipTxtRecord(d: Record<string, any>): DnsRecord | null {
+  if (!d.ownership_txt_record_name || !d.ownership_txt_record_value) return null;
+  if (d.verified === true || d.ownership_txt_verified === true) return null;
+  return { type: "TXT", name: String(d.ownership_txt_record_name), value: String(d.ownership_txt_record_value) };
+}
+
+/** Same wording as the dashboard's domain card, for providers that append the zone. */
+const RECORD_NAME_NOTE = "If your DNS provider adds your domain to record names, enter only the part before it.";
+
+const OWNERSHIP_TXT_REASONS: Record<string, string> = {
+  missing: "was not found yet",
+  mismatch: "was found, but its value does not match",
+  error: "could not be looked up right now; try again in a few minutes",
+};
+
+/**
+ * Prefix for a failed verify_domain result that names the ownership TXT
+ * record and why it did not pass. Empty when there is nothing to add.
+ */
+export function formatVerifyOwnershipHint(data: unknown): string {
+  const d = (data && typeof data === "object" ? data : {}) as Record<string, any>;
+  if (d.ownership_txt_verified !== false) return "";
+  const record = ownershipTxtRecord(d);
+  if (!record) return "";
+  const reason = OWNERSHIP_TXT_REASONS[String(d.ownership_txt_status)] ?? OWNERSHIP_TXT_REASONS.missing;
+  return [
+    `The Ulinkly ownership TXT record ${reason}. It must exist with exactly this value:`,
+    `- ${record.type}  ${record.name}  ->  ${record.value}`,
+    RECORD_NAME_NOTE,
+  ].join("\n");
+}
+
+/**
  * Build a human-readable list of the DNS records a custom domain needs, from
  * the fields the API attaches to the POST /domains response.
  */
 export function formatCustomDomainSetup(data: unknown, host: string): string {
   const d = (data && typeof data === "object" ? data : {}) as Record<string, any>;
   const records: DnsRecord[] = [];
+
+  const ownership = ownershipTxtRecord(d);
+  if (ownership) records.push(ownership);
 
   const rec = d.recommended_dns_record;
   if (rec && rec.type && rec.value) {
@@ -194,6 +236,7 @@ export function formatCustomDomainSetup(data: unknown, host: string): string {
   if (records.length > 0) {
     lines.push("Add these DNS records at your DNS provider:");
     for (const r of records) lines.push(`- ${r.type}  ${r.name}  ->  ${r.value}`);
+    lines.push(RECORD_NAME_NOTE);
   } else {
     lines.push("Open the Ulinkly dashboard (Domains) to see the DNS records to add at your DNS provider.");
   }
