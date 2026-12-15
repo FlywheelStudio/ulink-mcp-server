@@ -27,18 +27,12 @@ export function registerAuthTools(server: McpServer): void {
     },
     async () => {
       try {
-        // 1. Check API key
+        // Signed-in OAuth tokens come first: they are what the management
+        // tools use. ULINK_API_KEY alone covers only SDK routes.
         const apiKey = getApiKey();
-        if (apiKey) {
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({ authenticated: true, method: "api_key" }),
-            }],
-          };
-        }
+        const apiKeyField = apiKey ? { apiKeyConfigured: true } : {};
 
-        // 2. Check disk tokens
+        // 1. Check disk tokens
         const tokens = loadTokensFromDisk();
         if (tokens) {
           return {
@@ -48,12 +42,13 @@ export function registerAuthTools(server: McpServer): void {
                 authenticated: true,
                 method: "oauth",
                 expiresAt: tokens.expiresAt,
+                ...apiKeyField,
               }),
             }],
           };
         }
 
-        // 3. Attempt refresh with expired token's refresh token
+        // 2. Attempt refresh with expired token's refresh token
         const refreshToken = loadRefreshTokenFromDisk();
         if (refreshToken) {
           try {
@@ -66,12 +61,29 @@ export function registerAuthTools(server: McpServer): void {
                   authenticated: true,
                   method: "oauth",
                   expiresAt: newTokens.expiresAt,
+                  ...apiKeyField,
                 }),
               }],
             };
           } catch {
-            // Refresh failed — fall through to unauthenticated
+            // Refresh failed — fall through
           }
+        }
+
+        // 3. API key only
+        if (apiKey) {
+          return {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                authenticated: true,
+                method: "api_key",
+                signedIn: false,
+                message:
+                  "Only ULINK_API_KEY is configured. It works for SDK routes only; project, link, domain, API key and account tools need sign-in. Call the 'authenticate' tool to sign in.",
+              }),
+            }],
+          };
         }
 
         // 4. Not authenticated
@@ -111,21 +123,10 @@ export function registerAuthTools(server: McpServer): void {
     },
     async () => {
       try {
-        // 1. Check API key
-        const apiKey = getApiKey();
-        if (apiKey) {
-          return {
-            content: [{
-              type: "text",
-              text: JSON.stringify({
-                authenticated: true,
-                message: "Already authenticated via API key.",
-              }),
-            }],
-          };
-        }
+        // ULINK_API_KEY does not short-circuit sign-in: the key covers SDK
+        // routes only, and the management tools need an OAuth session.
 
-        // 2. Check existing tokens
+        // 1. Check existing tokens
         const existing = loadTokensFromDisk();
         if (existing) {
           return {
@@ -140,7 +141,7 @@ export function registerAuthTools(server: McpServer): void {
           };
         }
 
-        // 3. Run browser OAuth flow.
+        // 2. Run browser OAuth flow.
         //
         // The flow opens a browser and then waits for a loopback callback.
         // On machines where a browser cannot be launched (headless, SSH, no

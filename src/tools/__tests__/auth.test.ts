@@ -52,8 +52,10 @@ describe("Auth tools", () => {
   // check_auth_status
   // ---------------------------------------------------------------------------
   describe("check_auth_status", () => {
-    it("returns api_key method when ULINK_API_KEY is set", async () => {
+    it("returns api_key method and says sign-in is needed when only ULINK_API_KEY is set", async () => {
       mockedGetApiKey.mockReturnValue("test-api-key-123");
+      mockedLoadTokensFromDisk.mockReturnValue(undefined);
+      mockedLoadRefreshTokenFromDisk.mockReturnValue(undefined);
 
       const handler = getHandler("check_auth_status");
       const result = await handler({});
@@ -61,6 +63,25 @@ describe("Auth tools", () => {
       const parsed = JSON.parse(result.content[0].text);
       expect(parsed.authenticated).toBe(true);
       expect(parsed.method).toBe("api_key");
+      expect(parsed.signedIn).toBe(false);
+      expect(parsed.message).toContain("authenticate");
+    });
+
+    it("reports oauth when signed in even if ULINK_API_KEY is also set", async () => {
+      mockedGetApiKey.mockReturnValue("test-api-key-123");
+      mockedLoadTokensFromDisk.mockReturnValue({
+        accessToken: "tok",
+        refreshToken: "ref",
+        expiresAt: Date.now() + 3600_000,
+      });
+
+      const handler = getHandler("check_auth_status");
+      const result = await handler({});
+
+      const parsed = JSON.parse(result.content[0].text);
+      expect(parsed.authenticated).toBe(true);
+      expect(parsed.method).toBe("oauth");
+      expect(parsed.apiKeyConfigured).toBe(true);
     });
 
     it("returns authenticated when valid tokens on disk", async () => {
@@ -134,15 +155,24 @@ describe("Auth tools", () => {
   // authenticate
   // ---------------------------------------------------------------------------
   describe("authenticate", () => {
-    it("returns already authenticated when API key set", async () => {
+    it("runs the sign-in flow even when ULINK_API_KEY is set", async () => {
       mockedGetApiKey.mockReturnValue("test-api-key");
+      mockedLoadTokensFromDisk.mockReturnValue(undefined);
+      const tokens = {
+        accessToken: "new-access",
+        refreshToken: "new-refresh",
+        expiresAt: Date.now() + 3600_000,
+      };
+      mockedBrowserOAuthFlow.mockResolvedValue(tokens);
 
       const handler = getHandler("authenticate");
       const result = await handler({});
 
+      expect(mockedBrowserOAuthFlow).toHaveBeenCalled();
+      expect(mockedSaveTokensToDisk).toHaveBeenCalledWith(tokens);
       const parsed = JSON.parse(result.content[0].text);
       expect(parsed.authenticated).toBe(true);
-      expect(parsed.message).toContain("Already authenticated via API key");
+      expect(parsed.message).not.toContain("API key");
     });
 
     it("returns already authenticated when valid tokens exist", async () => {

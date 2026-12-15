@@ -35,6 +35,7 @@ describe("apiRequest", () => {
   let ApiError: typeof import("../ulink-api.js").ApiError;
 
   beforeEach(async () => {
+    vi.resetAllMocks();
     vi.stubGlobal("fetch", mockFetch);
     delete process.env.ULINK_API_URL;
 
@@ -59,26 +60,121 @@ describe("apiRequest", () => {
     ApiError = mod.ApiError;
   });
 
-  it("uses API key auth when ULINK_API_KEY is set", async () => {
+  const validTokens = (): OAuthTokens => ({
+    accessToken: "jwt-token",
+    refreshToken: "jwt-refresh",
+    expiresAt: Date.now() + 3600_000,
+  });
+  const okResponse = () => ({ ok: true, status: 200, json: async () => ({ id: 1 }) });
+  const sentHeaders = (): Record<string, string> =>
+    mockFetch.mock.calls[0][1].headers as Record<string, string>;
+
+  it("uses the OAuth token on management routes when signed in and ULINK_API_KEY is set", async () => {
     mockedGetApiKey.mockReturnValue("my-api-key");
-    mockFetch.mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ id: 1 }),
-    });
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
+    mockFetch.mockResolvedValue(okResponse());
 
     const result = await apiRequest("GET", "/projects");
 
-    expect(mockFetch).toHaveBeenCalledWith(
-      "https://api.ulink.ly/projects",
-      expect.objectContaining({
-        method: "GET",
-        headers: expect.objectContaining({
-          "x-app-key": "my-api-key",
-        }),
-      }),
-    );
+    expect(mockFetch).toHaveBeenCalledWith("https://api.ulink.ly/projects", expect.anything());
+    expect(sentHeaders().Authorization).toBe("Bearer jwt-token");
+    expect(sentHeaders()["x-app-key"]).toBeUndefined();
     expect(result).toEqual({ id: 1 });
+  });
+
+  it("uses the API key on /sdk routes when only ULINK_API_KEY is set", async () => {
+    mockedGetApiKey.mockReturnValue("my-api-key");
+    mockedLoadTokensFromDisk.mockReturnValue(undefined);
+    mockFetch.mockResolvedValue(okResponse());
+
+    await apiRequest("POST", "/sdk/links", { slug: "x" });
+
+    expect(sentHeaders()["x-app-key"]).toBe("my-api-key");
+    expect(sentHeaders().Authorization).toBeUndefined();
+  });
+
+  it("uses the API key on /sdk routes even when signed in (ApiKeyGuard rejects a JWT)", async () => {
+    mockedGetApiKey.mockReturnValue("my-api-key");
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
+    mockFetch.mockResolvedValue(okResponse());
+
+    await apiRequest("GET", "/sdk/links/abc");
+
+    expect(sentHeaders()["x-app-key"]).toBe("my-api-key");
+    expect(sentHeaders().Authorization).toBeUndefined();
+  });
+
+  it("uses the API key on cli-verification when only ULINK_API_KEY is set", async () => {
+    mockedGetApiKey.mockReturnValue("my-api-key");
+    mockedLoadTokensFromDisk.mockReturnValue(undefined);
+    mockFetch.mockResolvedValue(okResponse());
+
+    await apiRequest("POST", "/projects/p1/onboarding/cli-verification", {});
+
+    expect(sentHeaders()["x-app-key"]).toBe("my-api-key");
+  });
+
+  it("prefers the OAuth token on cli-verification when signed in", async () => {
+    mockedGetApiKey.mockReturnValue("my-api-key");
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
+    mockFetch.mockResolvedValue(okResponse());
+
+    await apiRequest("POST", "/projects/p1/onboarding/cli-verification", {});
+
+    expect(sentHeaders().Authorization).toBe("Bearer jwt-token");
+    expect(sentHeaders()["x-app-key"]).toBeUndefined();
+  });
+
+  it("calls the public plans route without sending the key when only ULINK_API_KEY is set", async () => {
+    mockedGetApiKey.mockReturnValue("my-api-key");
+    mockedLoadTokensFromDisk.mockReturnValue(undefined);
+    mockFetch.mockResolvedValue(okResponse());
+
+    await apiRequest("GET", "/subscriptions/plans?billingPeriod=yearly");
+
+    expect(sentHeaders()["x-app-key"]).toBeUndefined();
+    expect(sentHeaders().Authorization).toBeUndefined();
+  });
+
+  it("fails with a sign-in error, without calling the API, on a JWT-only route when only ULINK_API_KEY is set", async () => {
+    mockedGetApiKey.mockReturnValue("my-api-key");
+    mockedLoadTokensFromDisk.mockReturnValue(undefined);
+
+    const err = await apiRequest("GET", "/projects").catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("needs a signed-in Ulinkly account");
+    expect((err as Error).message).toContain("'authenticate'");
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(mockedBrowserOAuthFlow).not.toHaveBeenCalled();
+  });
+
+  it("gives the sign-in error when the OAuth refresh fails and only the key is left", async () => {
+    mockedGetApiKey.mockReturnValue("my-api-key");
+    mockedLoadTokensFromDisk.mockReturnValue({ ...validTokens(), expiresAt: Date.now() + 1_000 });
+    mockedRefreshAccessToken.mockRejectedValue(new Error("refresh failed"));
+
+    await expect(apiRequest("DELETE", "/api/v1/links/l1")).rejects.toThrow(
+      "needs a signed-in Ulinkly account",
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("names the calling tool in the sign-in error", async () => {
+    mockedGetApiKey.mockReturnValue("my-api-key");
+    mockedLoadTokensFromDisk.mockReturnValue(undefined);
+    const mod = await import("../ulink-api.js");
+
+    let handler: (() => Promise<unknown>) | undefined;
+    const server = {
+      registerTool: (_name: string, _config: unknown, cb: () => Promise<unknown>) => {
+        handler = cb;
+      },
+    };
+    mod.trackToolNames(server);
+    server.registerTool("list_projects", {}, () => mod.apiRequest("GET", "/projects"));
+
+    await expect(handler!()).rejects.toThrow("The 'list_projects' tool needs a signed-in Ulinkly account");
   });
 
   it("loads OAuth tokens from disk when no API key", async () => {
@@ -173,7 +269,8 @@ describe("apiRequest", () => {
   });
 
   it("sends Content-Type header and body for POST requests", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: true,
       status: 200,
@@ -195,7 +292,8 @@ describe("apiRequest", () => {
   });
 
   it("does not send Content-Type when no body", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: true,
       status: 200,
@@ -210,7 +308,8 @@ describe("apiRequest", () => {
   });
 
   it("returns undefined for 204 No Content responses", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: true,
       status: 204,
@@ -221,7 +320,8 @@ describe("apiRequest", () => {
   });
 
   it("throws ApiError with safe message for 404 (not backend details)", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: false,
       status: 404,
@@ -243,7 +343,8 @@ describe("apiRequest", () => {
   });
 
   it("passes through validation messages for 422", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: false,
       status: 422,
@@ -256,7 +357,8 @@ describe("apiRequest", () => {
   });
 
   it("returns safe message for 401", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: false,
       status: 401,
@@ -269,7 +371,8 @@ describe("apiRequest", () => {
   });
 
   it("returns safe message for 403", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: false,
       status: 403,
@@ -282,7 +385,8 @@ describe("apiRequest", () => {
   });
 
   it("returns a generic message for 5xx and never leaks backend detail", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: false,
       status: 500,
@@ -303,7 +407,8 @@ describe("apiRequest", () => {
   });
 
   it("surfaces the server message for request-shape errors (400)", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: false,
       status: 400,
@@ -318,7 +423,8 @@ describe("apiRequest", () => {
   });
 
   it("surfaces the server message for conflicts (409) with the status", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: false,
       status: 409,
@@ -334,7 +440,8 @@ describe("apiRequest", () => {
   });
 
   it("joins array validation messages (422) and shows the status", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: false,
       status: 422,
@@ -347,7 +454,8 @@ describe("apiRequest", () => {
   });
 
   it("keeps a non-2xx status visible even when the message is generic (401)", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: false,
       status: 401,
@@ -366,7 +474,8 @@ describe("apiRequest", () => {
   });
 
   it("returns generic message when response body is not JSON", async () => {
-    mockedGetApiKey.mockReturnValue("key");
+    mockedGetApiKey.mockReturnValue(undefined);
+    mockedLoadTokensFromDisk.mockReturnValue(validTokens());
     mockFetch.mockResolvedValue({
       ok: false,
       status: 502,
