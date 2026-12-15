@@ -1,6 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { getApiKey } from "../auth/api-key.js";
 import { refreshAccessToken, type OAuthTokens } from "../auth/oauth.js";
-import { loadTokensFromDisk, saveTokensToDisk } from "../auth/token-store.js";
+import {
+  loadTokensFromDisk,
+  loadRefreshTokenFromDisk,
+  saveTokensToDisk,
+} from "../auth/token-store.js";
 
 // Shown when a data tool is used without valid credentials. Data tools never
 // launch the browser flow themselves — the `authenticate` tool is the single
@@ -66,41 +71,149 @@ export class ApiError extends Error {
 let oauthTokens: OAuthTokens | undefined;
 
 // ---------------------------------------------------------------------------
+// Route auth classes
+// ---------------------------------------------------------------------------
+//
+// The API accepts an API key (x-app-key) on very few routes. Everything the
+// management tools call (projects, links, domains, api-keys, subscriptions,
+// onboarding) sits behind JwtAuthGuard and rejects a key with 401. Sources in
+// ulink_app apps/api/src:
+//   - modules/sdk-links/sdk-links.controller.ts: @Controller('sdk'), every
+//     route behind ApiKeyGuard (key only, a JWT is rejected).
+//   - modules/onboarding/onboarding.controller.ts: POST
+//     projects/:projectId/onboarding/cli-verification behind JwtOrApiKeyGuard.
+//   - modules/subscriptions/subscriptions.controller.ts: GET plans is @Public().
+
+export type RouteAuth = "api_key" | "jwt_or_api_key" | "public" | "jwt";
+
+export function routeAuth(method: string, path: string): RouteAuth {
+  const pathname = path.split("?")[0];
+  const verb = method.toUpperCase();
+  if (pathname === "/sdk" || pathname.startsWith("/sdk/")) return "api_key";
+  if (
+    verb === "POST" &&
+    /^\/projects\/[^/]+\/onboarding\/cli-verification$/.test(pathname)
+  ) {
+    return "jwt_or_api_key";
+  }
+  if (verb === "GET" && pathname === "/subscriptions/plans") return "public";
+  return "jwt";
+}
+
+// ---------------------------------------------------------------------------
+// Tool context — lets errors name the tool that made the request
+// ---------------------------------------------------------------------------
+
+const toolContext = new AsyncLocalStorage<{ tool: string }>();
+
+type ToolRegistrar = {
+  registerTool: (...args: any[]) => unknown;
+};
+
+/**
+ * Wrap server.registerTool so every tool handler runs with its tool name in
+ * scope. apiRequest reads it to name the tool in sign-in errors.
+ */
+export function trackToolNames<S extends ToolRegistrar>(server: S): S {
+  const original = server.registerTool.bind(server);
+  server.registerTool = (...args: any[]) => {
+    const name = args[0];
+    const last = args.length - 1;
+    const handler = args[last];
+    if (typeof name === "string" && typeof handler === "function") {
+      args[last] = (...handlerArgs: unknown[]) =>
+        toolContext.run({ tool: name }, () => handler(...handlerArgs));
+    }
+    return original(...args);
+  };
+  return server;
+}
+
+function signInRequiredMessage(): string {
+  const tool = toolContext.getStore()?.tool;
+  const subject = tool ? `The '${tool}' tool` : "This request";
+  return (
+    `${subject} needs a signed-in Ulinkly account. ULINK_API_KEY only works for SDK routes ` +
+    "(/sdk/*) and CLI verification; it cannot manage projects, links, domains, API keys or billing. " +
+    "Call the 'authenticate' tool to sign in, then retry."
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Auth helper
 // ---------------------------------------------------------------------------
 
-async function ensureAuth(): Promise<{ header: string; value: string }> {
-  // 1. API-key takes precedence
-  const apiKey = getApiKey();
-  if (apiKey) {
-    return { header: "x-app-key", value: apiKey };
-  }
+type AuthHeader = { header: string; value: string } | null;
 
-  // 2. OAuth — use cached tokens only. Never launch the browser flow from a
-  //    data tool: that would either pop a surprise browser or, on a headless
-  //    machine, block silently with no URL the user can act on. Sign-in is the
-  //    `authenticate` tool's job.
+/**
+ * Returns cached OAuth tokens, refreshing them when close to expiry. Returns
+ * undefined when the user is not signed in or the refresh failed. Never
+ * launches the browser flow: sign-in is the `authenticate` tool's job.
+ */
+async function getOAuthTokens(): Promise<OAuthTokens | undefined> {
   if (!oauthTokens) {
     oauthTokens = loadTokensFromDisk();
   }
-  if (!oauthTokens) {
-    throw new Error(NOT_AUTHENTICATED_MESSAGE);
-  }
+  if (!oauthTokens) return undefined;
 
-  // 3. Auto-refresh if token expires within the buffer.
   if (oauthTokens.expiresAt - Date.now() < TOKEN_REFRESH_BUFFER_MS) {
+    // The CLI shares this session and may have refreshed or signed in since
+    // the cache was filled. Prefer what is on disk, so a stale cached session
+    // never overwrites a newer one and an already-rotated refresh token is
+    // never reused.
+    const disk = loadTokensFromDisk();
+    if (disk && disk.accessToken !== oauthTokens.accessToken) {
+      oauthTokens = disk;
+      if (oauthTokens.expiresAt - Date.now() >= TOKEN_REFRESH_BUFFER_MS) {
+        return oauthTokens;
+      }
+    }
+    // Disk refresh token first; the cached one only when disk has no session
+    // (for example after `ulink logout`).
+    const refreshToken = loadRefreshTokenFromDisk() ?? oauthTokens.refreshToken;
     try {
-      oauthTokens = await refreshAccessToken(oauthTokens.refreshToken);
-      saveTokensToDisk(oauthTokens);
+      oauthTokens = await refreshAccessToken(refreshToken);
+      saveTokensToDisk(oauthTokens, refreshToken);
     } catch {
-      // Refresh failed — require an explicit re-authentication rather than
-      // silently launching the browser flow here.
+      // Refresh failed — require an explicit re-authentication.
       oauthTokens = undefined;
-      throw new Error(NOT_AUTHENTICATED_MESSAGE);
     }
   }
+  return oauthTokens;
+}
 
-  return { header: "Authorization", value: `Bearer ${oauthTokens.accessToken}` };
+function bearer(tokens: OAuthTokens): AuthHeader {
+  return { header: "Authorization", value: `Bearer ${tokens.accessToken}` };
+}
+
+async function ensureAuth(method: string, path: string): Promise<AuthHeader> {
+  const apiKey = getApiKey();
+  const kind = routeAuth(method, path);
+
+  // Key-only routes (ApiKeyGuard) reject a JWT, so only the key works there.
+  if (kind === "api_key") {
+    if (apiKey) return { header: "x-app-key", value: apiKey };
+    throw new Error(
+      "This request needs an API key. Set ULINK_API_KEY to a project API key, then retry.",
+    );
+  }
+
+  // Every other route: prefer the signed-in user's token.
+  const tokens = await getOAuthTokens();
+  if (tokens) return bearer(tokens);
+
+  if (kind === "jwt_or_api_key" && apiKey) {
+    return { header: "x-app-key", value: apiKey };
+  }
+  if (kind === "public" && apiKey) {
+    // Public route: no credentials needed, and the key is not sent.
+    return null;
+  }
+  if (kind === "jwt" && apiKey) {
+    // Never send the key to a JWT-only route: it is rejected with a bare 401.
+    throw new Error(signInRequiredMessage());
+  }
+  throw new Error(NOT_AUTHENTICATED_MESSAGE);
 }
 
 // ---------------------------------------------------------------------------
@@ -114,12 +227,14 @@ export async function apiRequest<T>(
 ): Promise<T> {
   enforceRateLimit();
 
-  const auth = await ensureAuth();
+  const auth = await ensureAuth(method, path);
 
   const headers: Record<string, string> = {
-    [auth.header]: auth.value,
     "X-ULink-Source": "mcp_server",
   };
+  if (auth) {
+    headers[auth.header] = auth.value;
+  }
 
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";

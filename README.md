@@ -62,7 +62,7 @@ Otherwise, your MCP client will open a browser window for authentication on firs
 
 #### API Key (alternative)
 
-For CI environments or headless servers, set the `ULINK_API_KEY` environment variable to skip the browser flow:
+An API key covers SDK routes only (`/sdk/*`, such as SDK link creation) and CLI verification. Project, link, domain, API key and account tools need a signed-in session; when both are present, the MCP server uses the sign-in for those tools. To set a key:
 
 **Claude Code:**
 
@@ -147,7 +147,7 @@ Validation rules for passthrough parameters: keys must match `[A-Za-z0-9_-]{1,64
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ULINK_API_KEY` | — | API key for authentication (skips browser OAuth flow) |
+| `ULINK_API_KEY` | — | API key for SDK routes only; management tools still need sign-in |
 
 ## Requirements
 

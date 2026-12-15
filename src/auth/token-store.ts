@@ -96,17 +96,14 @@ export function loadTokensFromDisk(): OAuthTokens | undefined {
       return undefined;
     }
 
-    // Migrate legacy tokens to encrypted format on next save
-    const tokens: OAuthTokens = {
+    // Loading never writes the file. The plaintext `auth` section belongs to
+    // the ulink CLI, which reads only that key; rewriting it here signed the
+    // CLI out.
+    return {
       accessToken: auth.token,
       refreshToken: auth.refreshToken,
       expiresAt,
     };
-
-    // Auto-migrate: re-save in encrypted format
-    saveTokensToDisk(tokens);
-
-    return tokens;
   } catch {
     return undefined;
   }
@@ -146,11 +143,43 @@ export function loadRefreshTokenFromDisk(): string | undefined {
 }
 
 /**
- * Persist OAuthTokens to ~/.ulink/config.json using encrypted storage.
- * Preserves projects, supabaseUrl, supabaseAnonKey and all other fields.
- * Removes legacy plaintext auth section on save.
+ * Read the `sub` and `email` claims from a JWT access token without verifying
+ * it (the token came straight from the auth server). Returns undefined when
+ * the token is not a JWT or either claim is missing.
  */
-export function saveTokensToDisk(tokens: OAuthTokens): void {
+function userFromAccessToken(token: string): { email: string; userId: string } | undefined {
+  try {
+    const payload = token.split(".")[1];
+    if (!payload) return undefined;
+    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf-8")) as Record<string, unknown>;
+    if (typeof claims.sub !== "string" || typeof claims.email !== "string") return undefined;
+    return { email: claims.email, userId: claims.sub };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Persist OAuthTokens to ~/.ulink/config.json.
+ * Preserves projects, supabaseUrl, supabaseAnonKey and all other fields.
+ *
+ * If the ulink CLI is signed in (plaintext `auth` with type "jwt"), the CLI
+ * and the MCP share that session: update `auth` in place with the new tokens
+ * (keeping `type` and any other fields) and drop `auth_encrypted`, so there is
+ * one copy of the rotating refresh token. The CLI reads only `auth`
+ * (ulink_cli lib/models/auth_config.dart). Otherwise write `auth_encrypted`.
+ *
+ * `previousRefreshToken` is the refresh token that was exchanged for `tokens`.
+ * When given, the CLI's `auth` is updated only if it still holds that token.
+ * If it holds a different one, the CLI signed in or refreshed meanwhile; the
+ * file is left alone so its newer session is not overwritten, and the caller
+ * keeps `tokens` in memory only.
+ *
+ * Without `previousRefreshToken` (a fresh sign-in), `user` is set from the new
+ * access token's `sub` and `email` claims when `sub` differs from the stored
+ * user id, so the CLI does not show the previous account.
+ */
+export function saveTokensToDisk(tokens: OAuthTokens, previousRefreshToken?: string): void {
   try {
     let config: Record<string, unknown> = {};
     try {
@@ -167,9 +196,38 @@ export function saveTokensToDisk(tokens: OAuthTokens): void {
       expiresAt: new Date(tokens.expiresAt).toISOString(),
     };
 
-    config.auth_encrypted = encrypt(JSON.stringify(authData));
-    // Remove legacy plaintext auth if present
-    delete config.auth;
+    const cliAuth = config.auth;
+    if (
+      cliAuth !== null &&
+      typeof cliAuth === "object" &&
+      !Array.isArray(cliAuth) &&
+      (cliAuth as Record<string, unknown>).type === "jwt"
+    ) {
+      const current = cliAuth as Record<string, unknown>;
+      if (previousRefreshToken !== undefined && current.refreshToken !== previousRefreshToken) {
+        // The CLI wrote a newer session since this refresh started.
+        return;
+      }
+      // CLI session: update in place, never delete it.
+      const updated: Record<string, unknown> = {
+        ...current,
+        token: authData.token,
+        refreshToken: authData.refreshToken,
+        expiresAt: authData.expiresAt,
+      };
+      if (previousRefreshToken === undefined) {
+        const user = userFromAccessToken(tokens.accessToken);
+        const storedUserId = (current.user as { userId?: unknown } | undefined)?.userId;
+        if (user && user.userId !== storedUserId) {
+          updated.user = user;
+        }
+      }
+      config.auth = updated;
+      delete config.auth_encrypted;
+    } else {
+      // MCP-only (or a CLI API-key login, left untouched).
+      config.auth_encrypted = encrypt(JSON.stringify(authData));
+    }
 
     mkdirSync(CONFIG_DIR, { recursive: true });
     writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + "\n", "utf-8");
