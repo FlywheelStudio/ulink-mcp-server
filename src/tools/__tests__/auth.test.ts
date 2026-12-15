@@ -52,7 +52,7 @@ describe("Auth tools", () => {
   // check_auth_status
   // ---------------------------------------------------------------------------
   describe("check_auth_status", () => {
-    it("returns api_key method and says sign-in is needed when only ULINK_API_KEY is set", async () => {
+    it("reports not authenticated and says sign-in is needed when only ULINK_API_KEY is set", async () => {
       mockedGetApiKey.mockReturnValue("test-api-key-123");
       mockedLoadTokensFromDisk.mockReturnValue(undefined);
       mockedLoadRefreshTokenFromDisk.mockReturnValue(undefined);
@@ -61,9 +61,9 @@ describe("Auth tools", () => {
       const result = await handler({});
 
       const parsed = JSON.parse(result.content[0].text);
-      expect(parsed.authenticated).toBe(true);
-      expect(parsed.method).toBe("api_key");
+      expect(parsed.authenticated).toBe(false);
       expect(parsed.signedIn).toBe(false);
+      expect(parsed.apiKeyConfigured).toBe(true);
       expect(parsed.message).toContain("authenticate");
     });
 
