@@ -8,7 +8,8 @@ vi.mock("node:fs", () => ({
   mkdirSync: vi.fn(),
   renameSync: vi.fn(),
   unlinkSync: vi.fn(),
-  realpathSync: vi.fn(),
+  lstatSync: vi.fn(),
+  readlinkSync: vi.fn(),
   readdirSync: vi.fn(),
   statSync: vi.fn(),
 }));
@@ -30,7 +31,7 @@ import {
   mkdirSync,
   renameSync,
   unlinkSync,
-  realpathSync,
+  lstatSync,
   readdirSync,
 } from "node:fs";
 import { loadTokensFromDisk, saveTokensToDisk } from "../token-store.js";
@@ -44,7 +45,9 @@ const mockedUnlinkSync = vi.mocked(unlinkSync);
 // mockReset clears implementations before each test; restore pass-through
 // defaults: config.json is not a symlink, and the directory has no temp files.
 beforeEach(() => {
-  vi.mocked(realpathSync).mockImplementation(((p: string) => p) as never);
+  vi.mocked(lstatSync).mockImplementation(() => {
+    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  });
   vi.mocked(readdirSync).mockReturnValue([] as never);
 });
 

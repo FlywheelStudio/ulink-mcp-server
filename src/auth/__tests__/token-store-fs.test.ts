@@ -115,6 +115,51 @@ describe("symlinked config.json", () => {
     expect(readdirSync(configDir)).toEqual(["config.json"]);
     expect(loadTokensFromDisk()?.accessToken).toBe("a");
   });
+
+  it.skipIf(process.platform === "win32")("creates the target of a dangling link and keeps the link", () => {
+    const target = join(dotfilesDir, "nested", "ulink-config.json");
+    mkdirSync(configDir, { recursive: true });
+    symlinkSync(target, configPath);
+
+    saveTokensToDisk(tokens);
+
+    expect(lstatSync(configPath).isSymbolicLink()).toBe(true);
+    expect(typeof JSON.parse(readFileSync(target, "utf-8")).auth_encrypted).toBe("string");
+    expect(readdirSync(configDir)).toEqual(["config.json"]);
+    expect(loadTokensFromDisk()?.accessToken).toBe("a");
+  });
+
+  it.skipIf(process.platform === "win32")("follows a chain of relative links to the final target", () => {
+    mkdirSync(join(dotfilesDir, "real"), { recursive: true });
+    const target = join(dotfilesDir, "real", "config.json");
+    writeFileSync(target, JSON.stringify({ projects: ["p1"] }));
+    // dotfiles/hop.json -> real/config.json (relative to dotfiles/)
+    symlinkSync(join("real", "config.json"), join(dotfilesDir, "hop.json"));
+    mkdirSync(configDir, { recursive: true });
+    // ~/.ulink/config.json -> ../dotfiles/hop.json (relative to ~/.ulink/)
+    symlinkSync(join("..", "dotfiles", "hop.json"), configPath);
+
+    saveTokensToDisk(tokens);
+
+    expect(lstatSync(configPath).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(dotfilesDir, "hop.json")).isSymbolicLink()).toBe(true);
+    const written = JSON.parse(readFileSync(target, "utf-8"));
+    expect(written.projects).toEqual(["p1"]);
+    expect(typeof written.auth_encrypted).toBe("string");
+    expect(readdirSync(join(dotfilesDir, "real"))).toEqual(["config.json"]);
+  });
+
+  it.skipIf(process.platform === "win32")("does not save through a symlink loop", () => {
+    mkdirSync(configDir, { recursive: true });
+    symlinkSync("config.json", configPath);
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    saveTokensToDisk(tokens);
+
+    expect(spy).toHaveBeenCalledWith("Failed to save tokens to disk:", expect.objectContaining({ code: "ELOOP" }));
+    expect(lstatSync(configPath).isSymbolicLink()).toBe(true);
+    spy.mockRestore();
+  });
 });
 
 describe("leftover temp files", () => {
@@ -125,15 +170,25 @@ describe("leftover temp files", () => {
     const stale = join(configDir, ".config.json.111.aaaaaaaaaaaa.tmp");
     const recent = join(configDir, ".config.json.222.bbbbbbbbbbbb.tmp");
     const unrelated = join(configDir, "notes.tmp");
-    for (const f of [stale, recent, unrelated]) writeFileSync(f, "{}");
+    // Same prefix and suffix, but not a name this code creates.
+    const lookalikes = [".config.json.backup.tmp", ".config.json.111.ABCDEF123456.tmp", ".config.json.111.abc.tmp"].map((n) =>
+      join(configDir, n),
+    );
+    for (const f of [stale, recent, unrelated, ...lookalikes]) writeFileSync(f, "{}");
     const old = new Date(Date.now() - 11 * 60_000);
-    utimesSync(stale, old, old);
-    utimesSync(unrelated, old, old);
+    for (const f of [stale, unrelated, ...lookalikes]) utimesSync(f, old, old);
 
     saveTokensToDisk(tokens);
 
     expect(readdirSync(configDir).sort()).toEqual(
-      [".config.json.222.bbbbbbbbbbbb.tmp", "config.json", "notes.tmp"].sort(),
+      [
+        ".config.json.111.ABCDEF123456.tmp",
+        ".config.json.111.abc.tmp",
+        ".config.json.222.bbbbbbbbbbbb.tmp",
+        ".config.json.backup.tmp",
+        "config.json",
+        "notes.tmp",
+      ].sort(),
     );
   });
 });

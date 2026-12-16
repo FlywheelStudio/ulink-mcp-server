@@ -4,13 +4,14 @@ import {
   mkdirSync,
   renameSync,
   unlinkSync,
-  realpathSync,
+  lstatSync,
+  readlinkSync,
   readdirSync,
   statSync,
 } from "node:fs";
 import { createCipheriv, createDecipheriv, scryptSync, randomBytes } from "node:crypto";
 import { homedir, hostname, userInfo } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { OAuthTokens } from "./oauth.js";
 
 const CONFIG_DIR = join(homedir(), ".ulink");
@@ -193,17 +194,30 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+/** Same limit as Linux's MAXSYMLINKS. */
+const MAX_SYMLINK_HOPS = 40;
+
 /**
  * The file to replace. If config.json is a symlink (for example into a
- * dotfiles repo), write to its target so the link survives the rename.
+ * dotfiles repo), follow the chain and write to its final target, so the link
+ * survives the rename. A link whose target does not exist yet is followed too:
+ * the save creates the target. If config.json does not exist at all, write
+ * config.json itself.
  */
 function resolveConfigTarget(): string {
-  try {
-    return realpathSync(CONFIG_PATH);
-  } catch {
-    // Missing (first save) or a dangling link: write config.json itself.
-    return CONFIG_PATH;
+  let path = CONFIG_PATH;
+  for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop++) {
+    let isLink: boolean;
+    try {
+      isLink = lstatSync(path).isSymbolicLink();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return path;
+      throw err;
+    }
+    if (!isLink) return path;
+    path = resolve(dirname(path), readlinkSync(path));
   }
+  throw Object.assign(new Error(`Too many symbolic links at ${CONFIG_PATH}`), { code: "ELOOP" });
 }
 
 /**
@@ -229,10 +243,12 @@ function renameWithRetry(from: string, to: string): void {
 /** Best effort: remove temp files a crashed save left next to the target. */
 function removeStaleTempFiles(dir: string, targetName: string): void {
   try {
-    const prefix = `.${targetName}.`;
+    // Only names this code creates: .<name>.<pid>.<12 hex>.tmp
+    const escaped = targetName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const ours = new RegExp(`^\\.${escaped}\\.\\d+\\.[0-9a-f]{12}\\.tmp$`);
     const cutoff = Date.now() - STALE_TEMP_MS;
     for (const name of readdirSync(dir)) {
-      if (!name.startsWith(prefix) || !name.endsWith(".tmp")) continue;
+      if (!ours.test(name)) continue;
       const path = join(dir, name);
       try {
         if (statSync(path).mtimeMs < cutoff) unlinkSync(path);
@@ -256,6 +272,7 @@ function writeConfigAtomic(config: Record<string, unknown>): void {
   const target = resolveConfigTarget();
   const dir = dirname(target);
   const name = basename(target);
+  if (dir !== CONFIG_DIR) mkdirSync(dir, { recursive: true });
   removeStaleTempFiles(dir, name);
   const tmpPath = join(dir, `.${name}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
   try {
