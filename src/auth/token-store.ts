@@ -6,6 +6,7 @@ import {
   unlinkSync,
   lstatSync,
   readlinkSync,
+  realpathSync,
   readdirSync,
   statSync,
 } from "node:fs";
@@ -199,12 +200,17 @@ const MAX_SYMLINK_HOPS = 40;
 
 /**
  * The file to replace. If config.json is a symlink (for example into a
- * dotfiles repo), follow the chain and write to its final target, so the link
- * survives the rename. A link whose target does not exist yet is followed too:
- * the save creates the target. If config.json does not exist at all, write
- * config.json itself.
+ * dotfiles repo), write to its final target, so the link survives the rename.
+ * A link whose target does not exist yet is followed too: the save creates the
+ * target. If config.json does not exist at all, write config.json itself.
  */
 function resolveConfigTarget(): string {
+  try {
+    return realpathSync(CONFIG_PATH);
+  } catch (err) {
+    // ENOENT: config.json is missing, or a link in the chain dangles.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
   let path = CONFIG_PATH;
   for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop++) {
     let isLink: boolean;
@@ -215,7 +221,15 @@ function resolveConfigTarget(): string {
       throw err;
     }
     if (!isLink) return path;
-    path = resolve(dirname(path), readlinkSync(path));
+    // Resolve against the link's real directory, not lexically: a ".." in the
+    // link must climb from where the directory really is.
+    let base = dirname(path);
+    try {
+      base = realpathSync(base);
+    } catch {
+      // Directory gone: keep the lexical path.
+    }
+    path = resolve(base, readlinkSync(path));
   }
   throw Object.assign(new Error(`Too many symbolic links at ${CONFIG_PATH}`), { code: "ELOOP" });
 }

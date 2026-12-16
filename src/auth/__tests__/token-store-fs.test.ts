@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -147,6 +148,30 @@ describe("symlinked config.json", () => {
     expect(written.projects).toEqual(["p1"]);
     expect(typeof written.auth_encrypted).toBe("string");
     expect(readdirSync(join(dotfilesDir, "real"))).toEqual(["config.json"]);
+  });
+
+  it.skipIf(process.platform === "win32")("resolves .. in a dangling link from the real directory, not lexically", () => {
+    // ~/.ulink -> dotfiles/ulinkdir, config.json -> ../shared/config.json (missing).
+    // The target is dotfiles/shared/config.json, not ~/shared/config.json.
+    const realDir = join(dotfilesDir, "ulinkdir");
+    mkdirSync(realDir, { recursive: true });
+    rmSync(configDir, { recursive: true, force: true });
+    symlinkSync(realDir, configDir);
+    symlinkSync(join("..", "shared", "config.json"), join(realDir, "config.json"));
+    const lexical = join(tempHome, "shared");
+
+    try {
+      saveTokensToDisk(tokens);
+
+      const target = join(dotfilesDir, "shared", "config.json");
+      expect(typeof JSON.parse(readFileSync(target, "utf-8")).auth_encrypted).toBe("string");
+      expect(lstatSync(join(realDir, "config.json")).isSymbolicLink()).toBe(true);
+      expect(existsSync(lexical)).toBe(false);
+      expect(loadTokensFromDisk()?.accessToken).toBe("a");
+    } finally {
+      rmSync(configDir, { force: true });
+      rmSync(lexical, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(process.platform === "win32")("does not save through a symlink loop", () => {
