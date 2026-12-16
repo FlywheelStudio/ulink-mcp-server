@@ -6,12 +6,12 @@
     "url": "https://github.com/FlywheelStudio/ulink-mcp-server",
     "source": "github"
   },
-  "version": "0.1.27",
+  "version": "0.1.28",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@ulinkly/mcp-server",
-      "version": "0.1.27",
+      "version": "0.1.28",
       "transport": {
         "type": "stdio"
       },
