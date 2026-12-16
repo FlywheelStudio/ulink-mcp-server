@@ -1,10 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterAll } from "vitest";
 import {
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -46,8 +49,11 @@ const jwt = (claims: Record<string, unknown>) =>
 
 const future = () => new Date(Date.now() + 3600_000).toISOString();
 
+const dotfilesDir = join(tempHome, "dotfiles");
+
 beforeEach(() => {
   rmSync(configDir, { recursive: true, force: true });
+  rmSync(dotfilesDir, { recursive: true, force: true });
 });
 
 afterAll(() => {
@@ -85,6 +91,50 @@ describe("atomic config writes", () => {
     expect(spy).toHaveBeenCalledWith("Failed to save tokens to disk:", expect.any(Error));
     expect(readdirSync(configDir)).toEqual(["config.json"]);
     spy.mockRestore();
+  });
+});
+
+describe("symlinked config.json", () => {
+  const tokens: OAuthTokens = { accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 3600_000 };
+
+  it.skipIf(process.platform === "win32")("writes through the link and keeps it a link", () => {
+    mkdirSync(dotfilesDir, { recursive: true });
+    const target = join(dotfilesDir, "ulink-config.json");
+    writeFileSync(target, JSON.stringify({ projects: ["p1"] }));
+    mkdirSync(configDir, { recursive: true });
+    symlinkSync(target, configPath);
+
+    saveTokensToDisk(tokens);
+
+    expect(lstatSync(configPath).isSymbolicLink()).toBe(true);
+    const written = JSON.parse(readFileSync(target, "utf-8"));
+    expect(written.projects).toEqual(["p1"]);
+    expect(typeof written.auth_encrypted).toBe("string");
+    expect(statSync(target).mode & 0o777).toBe(0o600);
+    expect(readdirSync(dotfilesDir)).toEqual(["ulink-config.json"]);
+    expect(readdirSync(configDir)).toEqual(["config.json"]);
+    expect(loadTokensFromDisk()?.accessToken).toBe("a");
+  });
+});
+
+describe("leftover temp files", () => {
+  const tokens: OAuthTokens = { accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 3600_000 };
+
+  it("removes temp files older than ten minutes and keeps recent ones", () => {
+    writeConfig({ projects: ["p1"] });
+    const stale = join(configDir, ".config.json.111.aaaaaaaaaaaa.tmp");
+    const recent = join(configDir, ".config.json.222.bbbbbbbbbbbb.tmp");
+    const unrelated = join(configDir, "notes.tmp");
+    for (const f of [stale, recent, unrelated]) writeFileSync(f, "{}");
+    const old = new Date(Date.now() - 11 * 60_000);
+    utimesSync(stale, old, old);
+    utimesSync(unrelated, old, old);
+
+    saveTokensToDisk(tokens);
+
+    expect(readdirSync(configDir).sort()).toEqual(
+      [".config.json.222.bbbbbbbbbbbb.tmp", "config.json", "notes.tmp"].sort(),
+    );
   });
 });
 

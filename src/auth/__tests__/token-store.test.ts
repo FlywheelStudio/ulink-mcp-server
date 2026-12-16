@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { OAuthTokens } from "../oauth.js";
 
 // Mock node:fs
@@ -8,6 +8,9 @@ vi.mock("node:fs", () => ({
   mkdirSync: vi.fn(),
   renameSync: vi.fn(),
   unlinkSync: vi.fn(),
+  realpathSync: vi.fn(),
+  readdirSync: vi.fn(),
+  statSync: vi.fn(),
 }));
 
 // Mock node:os — must include hostname and userInfo for encryption key derivation
@@ -21,13 +24,29 @@ vi.mock("node:os", async (importOriginal) => {
   };
 });
 
-import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  renameSync,
+  unlinkSync,
+  realpathSync,
+  readdirSync,
+} from "node:fs";
 import { loadTokensFromDisk, saveTokensToDisk } from "../token-store.js";
 
 const mockedReadFileSync = vi.mocked(readFileSync);
 const mockedWriteFileSync = vi.mocked(writeFileSync);
 const mockedMkdirSync = vi.mocked(mkdirSync);
 const mockedRenameSync = vi.mocked(renameSync);
+const mockedUnlinkSync = vi.mocked(unlinkSync);
+
+// mockReset clears implementations before each test; restore pass-through
+// defaults: config.json is not a symlink, and the directory has no temp files.
+beforeEach(() => {
+  vi.mocked(realpathSync).mockImplementation(((p: string) => p) as never);
+  vi.mocked(readdirSync).mockReturnValue([] as never);
+});
 
 // An unsigned JWT whose claims the store can read.
 const jwtFor = (claims: Record<string, unknown>) =>
@@ -407,5 +426,85 @@ describe("Encrypted token round-trip", () => {
     expect(loaded).toBeDefined();
     expect(loaded!.accessToken).toBe("roundtrip-access");
     expect(loaded!.refreshToken).toBe("roundtrip-refresh");
+  });
+});
+
+describe("writeConfigAtomic failure handling", () => {
+  const tokens: OAuthTokens = { accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 3600_000 };
+  const errno = (code: string) => Object.assign(new Error(code), { code });
+  const realPlatform = process.platform;
+  const setPlatform = (value: string) => Object.defineProperty(process, "platform", { value });
+
+  beforeEach(() => {
+    mockedReadFileSync.mockImplementation(() => {
+      throw errno("ENOENT");
+    });
+  });
+
+  afterEach(() => {
+    setPlatform(realPlatform);
+  });
+
+  it("on Windows, retries a rename that fails with EPERM or EBUSY, then succeeds", () => {
+    setPlatform("win32");
+    mockedRenameSync
+      .mockImplementationOnce(() => {
+        throw errno("EPERM");
+      })
+      .mockImplementationOnce(() => {
+        throw errno("EBUSY");
+      });
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    saveTokensToDisk(tokens);
+
+    expect(mockedRenameSync).toHaveBeenCalledTimes(3);
+    expect(spy).not.toHaveBeenCalled();
+    expect(mockedUnlinkSync).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it("on Windows, gives up after the retries, logs once, and removes the temp file", () => {
+    setPlatform("win32");
+    mockedRenameSync.mockImplementation(() => {
+      throw errno("EPERM");
+    });
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    saveTokensToDisk(tokens);
+
+    expect(mockedRenameSync).toHaveBeenCalledTimes(6);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith("Failed to save tokens to disk:", expect.objectContaining({ code: "EPERM" }));
+    expect(mockedUnlinkSync).toHaveBeenCalledTimes(1);
+    expect(mockedUnlinkSync.mock.calls[0][0]).toBe(mockedRenameSync.mock.calls[0][0]);
+    spy.mockRestore();
+  });
+
+  it("does not retry a failed rename on other platforms", () => {
+    setPlatform("linux");
+    mockedRenameSync.mockImplementation(() => {
+      throw errno("EPERM");
+    });
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    saveTokensToDisk(tokens);
+
+    expect(mockedRenameSync).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+  });
+
+  it("does not unlink the temp path when creating it fails with EEXIST", () => {
+    mockedWriteFileSync.mockImplementation(() => {
+      throw errno("EEXIST");
+    });
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    saveTokensToDisk(tokens);
+
+    expect(mockedRenameSync).not.toHaveBeenCalled();
+    expect(mockedUnlinkSync).not.toHaveBeenCalled();
+    spy.mockRestore();
   });
 });
