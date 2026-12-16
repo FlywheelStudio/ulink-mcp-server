@@ -133,8 +133,8 @@ Validation rules for passthrough parameters: keys must match `[A-Za-z0-9_-]{1,64
 
 #### API Keys
 
-- `list_api_keys`: Lists all API keys for a project (metadata only, not the key value).
-- `create_api_key`: Creates a new API key. The full key is only returned once — store it securely.
+- `list_api_keys`: Lists all API keys for a project (metadata only, not the key value), with each key's scope and last-used time when the API provides them.
+- `create_api_key`: Creates a new API key. The full key is only returned once — store it securely. Pass `sdkOnly: true` for a key embedded in a shipped mobile app; the default is full scope (SDK and links).
 - `revoke_api_key`: Permanently revokes an API key. Applications using this key will immediately lose access.
 
 #### Account & Billing
