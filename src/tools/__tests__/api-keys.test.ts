@@ -6,7 +6,7 @@ vi.mock("../../client/ulink-api.js", () => ({
 }));
 
 import { apiRequest } from "../../client/ulink-api.js";
-import { registerApiKeyTools } from "../api-keys.js";
+import { registerApiKeyTools, scopeLabel } from "../api-keys.js";
 
 const mockedApiRequest = vi.mocked(apiRequest);
 
@@ -35,6 +35,29 @@ describe("API Key tools", () => {
         `/api-keys?projectId=${encodeURIComponent("p1")}`,
       );
       expect(result.content[0].text).toBe(JSON.stringify(keys, null, 2));
+    });
+
+    it("adds a scope label and keeps lastUsedAt when the API sends them", async () => {
+      mockedApiRequest.mockResolvedValue([
+        { id: "k1", name: "Server", scopes: ["sdk", "links"], lastUsedAt: "2026-12-16T10:00:00.000Z" },
+        { id: "k2", name: "App", scopes: ["sdk"], lastUsedAt: null },
+      ]);
+
+      const result = await getHandler("list_api_keys")({ projectId: "p1" });
+      const keys = JSON.parse(result.content[0].text);
+
+      expect(keys[0]).toMatchObject({ scope: "Full (SDK and links)", lastUsedAt: "2026-12-16T10:00:00.000Z" });
+      expect(keys[1]).toMatchObject({ scope: "SDK only", lastUsedAt: null });
+    });
+
+    it("tolerates keys without scopes or lastUsedAt (older API)", async () => {
+      const keys = [{ id: "k1", name: "Old", createdAt: "2026-01-01T00:00:00.000Z" }];
+      mockedApiRequest.mockResolvedValue(keys);
+
+      const result = await getHandler("list_api_keys")({ projectId: "p1" });
+
+      expect(result.isError).toBeUndefined();
+      expect(JSON.parse(result.content[0].text)).toEqual(keys);
     });
 
     it("returns error on failure", async () => {
@@ -76,6 +99,37 @@ describe("API Key tools", () => {
       expect(result.content[0].text).toBe(JSON.stringify(newKey, null, 2));
     });
 
+    it("does not send scopes when sdkOnly is false", async () => {
+      mockedApiRequest.mockResolvedValue({ id: "k2", name: "Server", key: "ulk_x" });
+
+      await getHandler("create_api_key")({ projectId: "p1", name: "Server", sdkOnly: false });
+
+      expect(mockedApiRequest).toHaveBeenCalledWith("POST", "/api-keys?projectId=p1", { name: "Server" });
+    });
+
+    it("sends scopes [sdk] when sdkOnly is true and labels the result", async () => {
+      mockedApiRequest.mockResolvedValue({ id: "k3", name: "App", key: "ulk_y", scopes: ["sdk"] });
+
+      const result = await getHandler("create_api_key")({ projectId: "p1", name: "App", sdkOnly: true });
+
+      expect(mockedApiRequest).toHaveBeenCalledWith("POST", "/api-keys?projectId=p1", {
+        name: "App",
+        scopes: ["sdk"],
+      });
+      expect(JSON.parse(result.content[0].text)).toMatchObject({ scope: "SDK only" });
+      expect(result.content).toHaveLength(1);
+    });
+
+    it("warns when sdkOnly was requested but the response has no SDK-only scope", async () => {
+      // An API build that strips unknown body fields would create a full key.
+      mockedApiRequest.mockResolvedValue({ id: "k4", name: "App", key: "ulk_z" });
+
+      const result = await getHandler("create_api_key")({ projectId: "p1", name: "App", sdkOnly: true });
+
+      expect(result.content).toHaveLength(2);
+      expect(result.content[1].text).toContain("did not confirm an SDK-only scope");
+    });
+
     it("returns error on failure", async () => {
       mockedApiRequest.mockRejectedValue(new Error("Limit exceeded"));
 
@@ -83,6 +137,23 @@ describe("API Key tools", () => {
       const result = await handler({ projectId: "p1", name: "Test" });
 
       expect(result.isError).toBe(true);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // scopeLabel
+  // ---------------------------------------------------------------------------
+  describe("scopeLabel", () => {
+    it("maps known scope sets regardless of order", () => {
+      expect(scopeLabel(["links", "sdk"])).toBe("Full (SDK and links)");
+      expect(scopeLabel(["sdk"])).toBe("SDK only");
+      expect(scopeLabel(["links"])).toBe("Links only");
+    });
+
+    it("returns undefined for missing or empty scopes and passes unknown ones through", () => {
+      expect(scopeLabel(undefined)).toBeUndefined();
+      expect(scopeLabel([])).toBeUndefined();
+      expect(scopeLabel(["future"])).toBe("future");
     });
   });
 
