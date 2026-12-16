@@ -1,7 +1,18 @@
-import { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  mkdirSync,
+  renameSync,
+  unlinkSync,
+  lstatSync,
+  readlinkSync,
+  realpathSync,
+  readdirSync,
+  statSync,
+} from "node:fs";
 import { createCipheriv, createDecipheriv, scryptSync, randomBytes } from "node:crypto";
 import { homedir, hostname, userInfo } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { OAuthTokens } from "./oauth.js";
 
 const CONFIG_DIR = join(homedir(), ".ulink");
@@ -174,22 +185,121 @@ function userFromAccessToken(token: string): { email: string; userId: string } |
   }
 }
 
+/** Rename errors that Windows returns while another process holds the target open. */
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const RENAME_RETRY_DELAYS_MS = [20, 40, 80, 160, 320];
+/** Temp files older than this are leftovers from a crashed save. */
+const STALE_TEMP_MS = 10 * 60_000;
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Same limit as Linux's MAXSYMLINKS. */
+const MAX_SYMLINK_HOPS = 40;
+
 /**
- * Write config.json atomically: write a 0600 temp file in the same directory,
- * then rename it over config.json, so a concurrent reader (the CLI or another
- * MCP process) never sees a partly written file.
+ * The file to replace. If config.json is a symlink (for example into a
+ * dotfiles repo), write to its final target, so the link survives the rename.
+ * A link whose target does not exist yet is followed too: the save creates the
+ * target. If config.json does not exist at all, write config.json itself.
+ */
+function resolveConfigTarget(): string {
+  try {
+    return realpathSync(CONFIG_PATH);
+  } catch (err) {
+    // ENOENT: config.json is missing, or a link in the chain dangles.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  let path = CONFIG_PATH;
+  for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop++) {
+    let isLink: boolean;
+    try {
+      isLink = lstatSync(path).isSymbolicLink();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return path;
+      throw err;
+    }
+    if (!isLink) return path;
+    // Resolve against the link's real directory, not lexically: a ".." in the
+    // link must climb from where the directory really is.
+    let base = dirname(path);
+    try {
+      base = realpathSync(base);
+    } catch {
+      // Directory gone: keep the lexical path.
+    }
+    path = resolve(base, readlinkSync(path));
+  }
+  throw Object.assign(new Error(`Too many symbolic links at ${CONFIG_PATH}`), { code: "ELOOP" });
+}
+
+/**
+ * On Windows, renaming over a file another process holds open (an antivirus
+ * scan, an indexer, the CLI reading it) can fail with EPERM or EBUSY for a
+ * moment. Retry with a short backoff. The target is never deleted first, so a
+ * final failure leaves the old file intact.
+ */
+function renameWithRetry(from: string, to: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const retryable = process.platform === "win32" && code !== undefined && RETRYABLE_RENAME_CODES.has(code);
+      if (!retryable || attempt >= RENAME_RETRY_DELAYS_MS.length) throw err;
+      sleepSync(RENAME_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+
+/** Best effort: remove temp files a crashed save left next to the target. */
+function removeStaleTempFiles(dir: string, targetName: string): void {
+  try {
+    // Only names this code creates: .<name>.<pid>.<12 hex>.tmp
+    const escaped = targetName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const ours = new RegExp(`^\\.${escaped}\\.\\d+\\.[0-9a-f]{12}\\.tmp$`);
+    const cutoff = Date.now() - STALE_TEMP_MS;
+    for (const name of readdirSync(dir)) {
+      if (!ours.test(name)) continue;
+      const path = join(dir, name);
+      try {
+        if (statSync(path).mtimeMs < cutoff) unlinkSync(path);
+      } catch {
+        // Gone already, or not ours to remove.
+      }
+    }
+  } catch {
+    // Directory unreadable: leave it.
+  }
+}
+
+/**
+ * Write config.json atomically: write a 0600 temp file next to the real file
+ * (the symlink target, if config.json is a link), then rename it over that
+ * file, so a concurrent reader (the CLI or another MCP process) never sees a
+ * partly written file.
  */
 function writeConfigAtomic(config: Record<string, unknown>): void {
   mkdirSync(CONFIG_DIR, { recursive: true });
-  const tmpPath = join(CONFIG_DIR, `.config.json.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  const target = resolveConfigTarget();
+  const dir = dirname(target);
+  const name = basename(target);
+  if (dir !== CONFIG_DIR) mkdirSync(dir, { recursive: true });
+  removeStaleTempFiles(dir, name);
+  const tmpPath = join(dir, `.${name}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
   try {
     writeFileSync(tmpPath, JSON.stringify(config, null, 2) + "\n", { encoding: "utf-8", mode: 0o600, flag: "wx" });
-    renameSync(tmpPath, CONFIG_PATH);
+    renameWithRetry(tmpPath, target);
   } catch (err) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Temp file was never created or is already gone.
+    // EEXIST: the temp name belongs to another writer; leave its file alone.
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Temp file was never created or is already gone.
+      }
     }
     throw err;
   }
