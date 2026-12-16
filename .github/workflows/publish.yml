@@ -1,34 +1,82 @@
 name: Publish to npm
 
-# Auto-publish on tag push is DISABLED. The NPM_TOKEN secret lacks @ulinkly
-# scope write, so every tag push failed with E404 and, worse, half-staged the
-# version on npm — which then blocked a manual re-publish with E409 (this is
-# what happened to 0.1.19). Until the token is rotated with @ulinkly publish
-# rights, cut releases manually:
-#   npm ci && npm publish --access public
-# When the token is fixed, re-enable by restoring the `push: tags: ["v*"]`
-# trigger below. workflow_dispatch lets you run it by hand in the meantime.
+# Publishes on a v* tag through npm trusted publishing (GitHub OIDC). No npm
+# token or one-time code is used: npm checks that the run comes from this repo
+# and this workflow file (configured on npmjs.com under the package's
+# Settings > Trusted publishing). Provenance is attached automatically.
+#
+# Release: merge the version bump (package.json, package-lock.json,
+# server.json), then push tag vX.Y.Z. The job checks the tag matches
+# package.json, skips if that version is already on npm, publishes, then
+# publishes server.json to the MCP registry.
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
+    outputs:
+      published: ${{ steps.check.outputs.published }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           registry-url: https://registry.npmjs.org
 
-      - run: npm ci
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1 && npm --version
 
-      - run: npm run build
+      - name: Check the tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(node -p "require('./package.json').version")
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match package.json $version"; exit 1; }
 
-      - run: npm publish --access public --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Skip if this version is already on npm
+        id: check
+        run: |
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version is already published; nothing to do."
+            echo "published=already" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=new" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.check.outputs.published == 'new'
+        run: npm ci
+
+      - if: steps.check.outputs.published == 'new'
+        run: npm run build
+
+      - if: steps.check.outputs.published == 'new'
+        run: npx vitest run
+
+      - if: steps.check.outputs.published == 'new'
+        run: npm publish --access public
+
+  mcp-registry:
+    needs: publish
+    if: needs.publish.outputs.published == 'new'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install mcp-publisher v1.8.1
+        run: |
+          curl -sSL -o mcp-publisher.tgz https://github.com/modelcontextprotocol/registry/releases/download/v1.8.1/mcp-publisher_linux_amd64.tar.gz
+          echo "a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc  mcp-publisher.tgz" | sha256sum -c -
+          tar xzf mcp-publisher.tgz mcp-publisher
+
+      - run: ./mcp-publisher login github-oidc
+
+      - run: ./mcp-publisher publish
