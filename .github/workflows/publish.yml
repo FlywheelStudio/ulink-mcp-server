@@ -77,6 +77,23 @@ jobs:
           echo "a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc  mcp-publisher.tgz" | sha256sum -c -
           tar xzf mcp-publisher.tgz mcp-publisher
 
+      # npm can take a minute to list a version it just accepted; the registry
+      # rejects server.json until it does. Wait for it, then retry the publish.
+      - name: Wait for the version to appear on npm
+        run: |
+          version=$(node -p "require('./package.json').version")
+          for i in $(seq 1 30); do
+            if npm view "@ulinkly/mcp-server@$version" version >/dev/null 2>&1; then echo "npm lists $version"; exit 0; fi
+            sleep 10
+          done
+          echo "npm still does not list $version after 5 minutes"; exit 1
+
       - run: ./mcp-publisher login github-oidc
 
-      - run: ./mcp-publisher publish
+      - name: Publish server.json
+        run: |
+          for i in 1 2 3 4 5; do
+            ./mcp-publisher publish && exit 0
+            echo "Retrying in 30s"; sleep 30
+          done
+          exit 1
